@@ -9,13 +9,14 @@ use crate::{
         me::handler_me,
         messages::{get_message, latest_message_id},
         register::handler_register,
-        rooms::handler_create_room,
+        rooms::{handler_create_room, handler_get_rooms},
         ws::handler_ws,
     },
     middleware::{auth::auth_middleware, room_auth},
     state::AppState,
 };
 
+mod invites;
 mod login;
 mod me;
 mod messages;
@@ -29,12 +30,13 @@ pub fn init_api_router(app_state: AppState) -> Router {
         .route("/register", post(handler_register));
 
     let auth_router = Router::new()
+        .route("/invites", get(invites::list))
+        .route("/invites/{room_id}/accept", post(invites::accept))
         .route("/me", get(handler_me))
-        .route("/rooms", post(handler_create_room))
-        // .route("/rooms", get(handler_get_rooms))
-        ;
+        .route("/rooms", post(handler_create_room).get(handler_get_rooms));
 
     let room_router = Router::new()
+        .route("/rooms/{room_id}/invites", post(invites::invite))
         .route("/rooms/{room_id}/ws", any(handler_ws))
         .route("/rooms/{room_id}/messages", get(get_message))
         .route("/rooms/{room_id}/messages/meta", get(latest_message_id))
