@@ -3,13 +3,20 @@ use std::ops::Deref;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
 
-use sea_orm::Set;
+use sea_orm::{ConnectionTrait, DbBackend, Set, Statement, TransactionTrait};
 
+use crate::db::MessageDb;
 use crate::entity::RoomId;
 use crate::entity::message;
-use crate::db::MessageDb;
 
 pub async fn insert_message(db: &MessageDb, form: message::Model) -> Result<message::Model, DbErr> {
+    insert_on(&db.0, form).await
+}
+
+async fn insert_on(
+    db: &impl ConnectionTrait,
+    form: message::Model,
+) -> Result<message::Model, DbErr> {
     let active_model = message::ActiveModel {
         user_name: Set(form.user_name),
         content: Set(form.content),
@@ -19,7 +26,86 @@ pub async fn insert_message(db: &MessageDb, form: message::Model) -> Result<mess
         ..Default::default()
     };
 
-    active_model.insert(db.deref()).await
+    active_model.insert(db).await
+}
+
+async fn require_member(tx: &sea_orm::DatabaseTransaction, room: u32, user: u32) -> Result<(), DbErr> {
+    if tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
+        "SELECT 1 FROM room_users WHERE room_id=? AND user_id=?", [room.into(),user.into()]
+    )).await?.is_none() {
+        return Err(DbErr::Custom("room membership revoked".into()));
+    }
+    Ok(())
+}
+
+pub(crate) async fn insert_member_message(db: &MessageDb, form: message::Model) -> Result<message::Model,DbErr> {
+    let tx = db.begin().await?;
+    require_member(&tx,
+        form.room_id.ok_or_else(|| DbErr::Custom("missing room".into()))?,
+        form.user_id.ok_or_else(|| DbErr::Custom("missing user".into()))?,
+    ).await?;
+    let saved = insert_on(&tx, form).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+pub enum Receipt {
+    New(message::Model),
+    Replay(message::Model),
+    Conflict,
+}
+
+pub async fn insert_once(
+    db: &MessageDb,
+    form: message::Model,
+    key: &str,
+) -> Result<Receipt, DbErr> {
+    let room = form
+        .room_id
+        .ok_or_else(|| DbErr::Custom("missing room".into()))?;
+    let user = form
+        .user_id
+        .ok_or_else(|| DbErr::Custom("missing user".into()))?;
+    let params = || [room.into(), user.into(), key.into()];
+    let tx = db.begin().await?;
+    require_member(&tx, room, user).await?;
+    // Reserve first so concurrent retries serialize before reading the previous result.
+    let first = tx
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO message_keys(room_id,user_id,client_id) VALUES(?,?,?)
+         ON CONFLICT(room_id,user_id,client_id) DO NOTHING",
+            params(),
+        ))
+        .await?;
+    let receipt =
+        if first.rows_affected() == 0 {
+            let row = tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "SELECT message_id FROM message_keys WHERE room_id=? AND user_id=? AND client_id=?",
+            params())).await?.ok_or_else(|| DbErr::Custom("missing receipt".into()))?;
+            let id: i64 = row.try_get("", "message_id")?;
+            let saved = message::Entity::find_by_id(
+                u32::try_from(id).map_err(|_| DbErr::Custom("invalid id".into()))?,
+            )
+            .filter(message::Column::RoomId.eq(room))
+            .filter(message::Column::UserId.eq(user))
+            .one(&tx)
+            .await?
+            .ok_or_else(|| DbErr::Custom("missing message".into()))?;
+            if saved.content == form.content {
+                Receipt::Replay(saved)
+            } else {
+                Receipt::Conflict
+            }
+        } else {
+            let saved = insert_on(&tx, form).await?;
+            tx.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "UPDATE message_keys SET message_id=? WHERE room_id=? AND user_id=? AND client_id=?",
+            [saved.id.into(),room.into(),user.into(),key.into()])).await?;
+            Receipt::New(saved)
+        };
+    tx.commit().await?;
+    Ok(receipt)
 }
 
 pub async fn latest_message_id(db: &MessageDb, room_id: RoomId) -> Result<Option<u32>, DbErr> {
@@ -117,8 +203,8 @@ mod tests {
     }
 
     async fn create_test_room(db: &MessageDb) -> RoomId {
-        use crate::db::rooms;
         use crate::db::RoomDb;
+        use crate::db::rooms;
         use crate::entity::room;
 
         let room_db = RoomDb(db.0.clone());
@@ -239,8 +325,8 @@ mod tests {
         let room1_id = create_test_room(&db).await;
 
         // Create a second room
-        use crate::db::rooms;
         use crate::db::RoomDb;
+        use crate::db::rooms;
         use crate::entity::room;
         let room_db = RoomDb(db.0.clone());
         let room2 = rooms::create_room(
@@ -321,8 +407,8 @@ mod tests {
         let db = setup_test_db().await;
         let room1_id = create_test_room(&db).await;
 
-        use crate::db::rooms;
         use crate::db::RoomDb;
+        use crate::db::rooms;
         use crate::entity::room;
         let room_db = RoomDb(db.0.clone());
         let room2 = rooms::create_room(

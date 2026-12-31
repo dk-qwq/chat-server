@@ -57,6 +57,8 @@ pub(super) async fn handler_login(
                 cookie_jar.add(Cookie::new("token", user.token)),
                 axum::Json(json!({
                     "message": "登录成功",
+                    "user_id": user.id,
+                    "user_name": user.user_name,
                 })),
             )
                 .into_response(),

@@ -1,13 +1,13 @@
 use std::{collections::HashMap, ops::Deref, sync::Arc};
 
-use sea_orm::{DbErr, EntityTrait};
+use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, Set, TransactionTrait};
 use tokio::sync::{RwLock, mpsc};
 
 use crate::{
     config,
     db::rooms,
     db::{MessageDb, RoomDb},
-    entity::{RoomId, room},
+    entity::{RoomId, room, room_user},
     ws::{protocol::RoomCommand, room::RoomActor},
 };
 
@@ -50,7 +50,11 @@ impl Chathub {
         }
     }
 
-    pub async fn create_room(&self, form: room::Model) -> Result<RoomId, CreateRoomError> {
+    pub async fn create_room(
+        &self,
+        form: room::Model,
+        owner: u32,
+    ) -> Result<RoomId, CreateRoomError> {
         let room_name = form.room_name.clone();
 
         let existing = rooms::find_by_room_name(&self.room_db, room_name)
@@ -61,9 +65,28 @@ impl Chathub {
             return Err(CreateRoomError::DuplicateRoomName);
         }
 
-        let room = rooms::create_room(&self.room_db, form)
-            .await
-            .map_err(CreateRoomError::Db)?;
+        let tx = self.room_db.begin().await.map_err(CreateRoomError::Db)?;
+        let room = room::ActiveModel {
+            room_name: Set(form.room_name),
+            password: Set(form.password),
+            ..Default::default()
+        }
+        .insert(&tx)
+        .await
+        .map_err(|err| match err.sql_err() {
+            Some(sea_orm::SqlErr::UniqueConstraintViolation(_)) => {
+                CreateRoomError::DuplicateRoomName
+            }
+            _ => CreateRoomError::Db(err),
+        })?;
+        room_user::ActiveModel {
+            room_id: Set(room.id.clone()),
+            user_id: Set(owner),
+        }
+        .insert(&tx)
+        .await
+        .map_err(CreateRoomError::Db)?;
+        tx.commit().await.map_err(CreateRoomError::Db)?;
 
         let room_actor = RoomActor::new(
             room.id.clone(),

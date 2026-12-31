@@ -12,6 +12,42 @@ async fn connect(url: &str) -> DatabaseConnection {
     Database::connect(url).await.unwrap()
 }
 
+/// Use one database for all foreign keys, as in the integration fixtures.
+pub async fn open_app(url: &str) -> (UserDb, RoomDb, RoomUserDb, MessageDb) {
+    let db = connect(url).await;
+    let users = UserDb(db.clone());
+    let rooms = RoomDb(db.clone());
+    let members = RoomUserDb(db.clone());
+    let messages = MessageDb(db);
+    users.init_user_table().await;
+    rooms.init_room_table().await;
+    members.init_room_user_table().await;
+    messages.init_message_table().await;
+    messages
+        .execute_unprepared(
+            "CREATE TABLE IF NOT EXISTS room_invites (
+        room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY(user_id, room_id)
+    )",
+        )
+        .await
+        .expect("initialize room invites");
+    messages
+        .execute_unprepared(
+            "CREATE TABLE IF NOT EXISTS message_keys (
+        room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL,
+        message_id INTEGER UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+        PRIMARY KEY(room_id,user_id,client_id)
+    )",
+        )
+        .await
+        .expect("initialize message keys");
+    (users, rooms, members, messages)
+}
+
 #[derive(Clone)]
 pub struct UserDb(pub DatabaseConnection);
 

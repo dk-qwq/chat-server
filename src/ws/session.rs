@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{TryRng, rngs::SysRng};
 use tokio::sync::mpsc;
 
-use crate::entity::message;
+use super::protocol::Outbound;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(String);
@@ -24,11 +24,11 @@ impl Default for SessionId {
 pub struct SessionHandle {
     pub session_id: SessionId,
     pub user_name: String,
-    pub tx: mpsc::Sender<message::Model>,
+    pub tx: mpsc::Sender<Outbound>,
 }
 
 impl SessionHandle {
-    pub fn new(user_name: String, tx: mpsc::Sender<message::Model>) -> Self {
+    pub fn new(user_name: String, tx: mpsc::Sender<Outbound>) -> Self {
         Self {
             session_id: SessionId::default(),
             user_name,
@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn test_session_handle_creation() {
-        let (tx, _rx) = mpsc::channel::<message::Model>(1);
+        let (tx, _rx) = mpsc::channel::<Outbound>(1);
         let handle = SessionHandle::new("alice".to_string(), tx);
 
         assert!(handle.user_name == "alice");
@@ -92,8 +92,8 @@ mod tests {
 
     #[test]
     fn test_session_handle_unique_session_ids() {
-        let (tx1, _rx1) = mpsc::channel::<message::Model>(1);
-        let (tx2, _rx2) = mpsc::channel::<message::Model>(1);
+        let (tx1, _rx1) = mpsc::channel::<Outbound>(1);
+        let (tx2, _rx2) = mpsc::channel::<Outbound>(1);
 
         let handle1 = SessionHandle::new("user1".to_string(), tx1);
         let handle2 = SessionHandle::new("user2".to_string(), tx2);
