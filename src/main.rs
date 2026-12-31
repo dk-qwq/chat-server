@@ -1,12 +1,7 @@
 use axum::{Router, routing::get};
 use tower_http::trace::TraceLayer;
 
-use crate::{
-    api::init_api_router,
-    db::{MessageDb, RoomDb, RoomUserDb, UserDb},
-    state::AppState,
-    ws::hub::Chathub,
-};
+use crate::{api::init_api_router, state::AppState, ws::hub::Chathub};
 
 mod api;
 mod config;
@@ -18,15 +13,26 @@ mod utils;
 mod ws;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let user_db = UserDb::connect("sqlite://users.sqlite?mode=rwc").await;
-    let message_db = MessageDb::connect("sqlite://messages.sqlite?mode=rwc").await;
-    let room_db = RoomDb::connect("sqlite://rooms.sqlite?mode=rwc").await;
-    let room_users_db = RoomUserDb::connect("sqlite://room_user.sqlite?mode=rwc").await;
+    let legacy = [
+        "users.sqlite",
+        "messages.sqlite",
+        "rooms.sqlite",
+        "room_user.sqlite",
+    ];
+    if legacy
+        .iter()
+        .any(|file| std::path::Path::new(file).exists())
+    {
+        eprintln!("Legacy SQLite files detected. Migrate in a separate directory before starting.");
+        return std::process::ExitCode::FAILURE;
+    }
+    let (user_db, room_db, room_users_db, message_db) =
+        db::open_app("sqlite://chat.sqlite?mode=rwc").await;
 
     let chathub = Chathub::new(room_db.clone(), message_db.clone()).await;
 
@@ -45,6 +51,11 @@ async fn main() {
         .nest("/api", api_router)
         .layer(TraceLayer::new_for_http());
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    axum::serve(listener, app).await.unwrap()
+    let listener = tokio::net::TcpListener::bind(
+        std::env::var("CHAT_BIND").unwrap_or_else(|_| "0.0.0.0:3000".into()),
+    )
+    .await
+    .unwrap();
+    axum::serve(listener, app).await.unwrap();
+    std::process::ExitCode::SUCCESS
 }
